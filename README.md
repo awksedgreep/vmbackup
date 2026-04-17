@@ -30,7 +30,7 @@ This avoids QEMU NBD socket handling and avoids large local staging copies when 
 - `test_notifications.sh`: sends ntfy and email test notifications using the same alert format as the backup script
 - `vm_backup.sh`: snapshot-stream backup runner
 - `vm_restore.sh`: restore the newest `full-*` backup for a VM from remote or local compressed backups
-- `vm_retention.sh`: prune old `full-*` backup directories
+- `vm_retention.sh`: prune `full-*` backup directories older than `FULL_RETENTION_DAYS`
 - `cleanup.sh`: remove cron, logs, temp data, and backups while leaving the repo checkout in place
 
 ## Restore
@@ -91,4 +91,5 @@ Behavior notes:
 - email alerts require explicit `from` and `to` addresses plus a Resend API key
 - `ALERT_EMAIL_TO` may be a comma-separated recipient list
 - `setup.sh` writes cron entries that point back to this checkout, so `git pull` updates what cron runs.
+- when `REMOTE_HOST` is configured, `vm_retention.sh` prunes old backup directories on the remote host under `REMOTE_BACKUP_PATH`; otherwise it prunes under `LOCAL_BACKUP_PATH`
 - `zstd` must be installed on the hypervisor.
