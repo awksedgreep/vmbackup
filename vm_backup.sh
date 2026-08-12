@@ -16,13 +16,17 @@ fi
 export LIBVIRT_DEFAULT_URI="${LIBVIRT_DEFAULT_URI:-qemu:///system}"
 HYPERVISOR_HOSTNAME=$(hostname -s 2>/dev/null || hostname)
 
+STATE_DIR="${STATE_DIR:-/var/lib/vmbackup}"
+NBD_SOCKET_DIR="${NBD_SOCKET_DIR:-/var/lib/libvirt/vmbackup}"
+FULL_BACKUP_DAY="${FULL_BACKUP_DAY:-0}"
+
 if [ "$EUID" -ne 0 ]; then
     echo "Run as root"
     exit 1
 fi
 
 log() {
-    echo "[$(date +"%Y-%m-%d %H:%M:%S")] $1" | tee -a "$LOGFILE"
+    echo "[$(date +"%Y-%m-%d %H:%M:%S")] $1" >>"$LOGFILE"
 }
 
 build_email_to_json() {
@@ -79,215 +83,163 @@ remote_ssh_cmd() {
     fi
 }
 
-cleanup_snapshots() {
-    local vm="$1"
-    local manifest="$2"
-    local cleanup_failed=0
-
-    while IFS='|' read -r target source_path overlay_path backup_name; do
-        [ -n "$target" ] || continue
-
-        if ! virsh -c "$LIBVIRT_DEFAULT_URI" blockcommit "$vm" "$target" --active --pivot --verbose >>"$LOGFILE" 2>&1; then
-            log "Cleanup failed for $vm disk $target"
-            cleanup_failed=1
-            continue
-        fi
-
-        rm -f -- "$overlay_path"
-    done <"$manifest"
-
-    return "$cleanup_failed"
+shell_quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
-ensure_base_disks() {
-    local vm="$1"
-    local normalized=0
-    local line type device target source_path blockjob_info
+# Backups land on REMOTE_HOST when configured, otherwise under LOCAL_BACKUP_PATH.
+if [ -n "$REMOTE_HOST" ]; then
+    BACKUP_BASE="${REMOTE_BACKUP_PATH:-$LOCAL_BACKUP_PATH}"
+else
+    BACKUP_BASE="$LOCAL_BACKUP_PATH"
+fi
 
-    while read -r type device target source_path; do
-        [ "$type" = "file" ] || continue
-        [ "$device" = "disk" ] || continue
-        [ -n "$target" ] || continue
-
-        if [[ "$source_path" == *".vmbackup-"*".overlay.qcow2" ]]; then
-            log "Detected leftover overlay for $vm disk $target at $source_path"
-
-            blockjob_info=$(virsh -c "$LIBVIRT_DEFAULT_URI" blockjob "$vm" "$target" --info 2>&1 || true)
-            if printf '%s\n' "$blockjob_info" | grep -q "Active Block"; then
-                log "Active block job detected for $vm disk $target, attempting pivot"
-                if ! virsh -c "$LIBVIRT_DEFAULT_URI" blockjob "$vm" "$target" --pivot >>"$LOGFILE" 2>&1; then
-                    report_failure "Backup fail $vm: unable to complete active block job on $target"
-                    return 1
-                fi
-            else
-                if ! virsh -c "$LIBVIRT_DEFAULT_URI" blockcommit "$vm" "$target" --active --pivot --verbose >>"$LOGFILE" 2>&1; then
-                    report_failure "Backup fail $vm: unable to pivot leftover overlay on $target"
-                    return 1
-                fi
-            fi
-
-            normalized=1
-        fi
-    done < <(virsh -c "$LIBVIRT_DEFAULT_URI" domblklist --details "$vm" | awk 'NR>2 && NF >= 4 {print $1, $2, $3, $4}')
-
-    if [ "$normalized" -eq 1 ]; then
-        log "Normalized active disks for $vm before backup"
-    fi
-
-    return 0
-}
-
-stream_disk_to_remote() {
-    local source_path="$1"
-    local remote_file="$2"
-
-    zstd -T0 -q -c "$source_path" | remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "cat > '$remote_file'"
-}
-
-store_file() {
-    local source_file="$1"
-    local dest_file="$2"
-
+# stdin is closed on these control calls so ssh cannot swallow input belonging
+# to an enclosing loop. The data stream below deliberately keeps its stdin.
+target_mkdir() {
+    local dir="$1"
     if [ -n "$REMOTE_HOST" ]; then
-        remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "mkdir -p '$(dirname "$dest_file")'" >>"$LOGFILE" 2>&1 || return 1
-        cat "$source_file" | remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "cat > '$dest_file'"
+        remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "mkdir -p $(shell_quote "$dir")" </dev/null
     else
-        mkdir -p "$(dirname "$dest_file")"
-        cp "$source_file" "$dest_file"
+        mkdir -p "$dir"
     fi
+}
+
+target_rm() {
+    local path="$1"
+    if [ -n "$REMOTE_HOST" ]; then
+        remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "rm -f $(shell_quote "$path")" </dev/null || true
+    else
+        rm -f -- "$path" || true
+    fi
+}
+
+target_size() {
+    local path="$1"
+    if [ -n "$REMOTE_HOST" ]; then
+        remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "stat -c %s $(shell_quote "$path") 2>/dev/null" </dev/null 2>/dev/null
+    else
+        stat -c %s "$path" 2>/dev/null
+    fi
+}
+
+# Decide whether this run needs a fresh full backup. Incrementals are only
+# valid while the libvirt checkpoint chain and the recorded chain directory
+# both still exist, so any doubt resolves to full.
+select_level() {
+    local vm="$1" vm_state="$2" chain_file="$3"
+    local today last_full checkpoint_list
+
+    if [ ! -s "$chain_file" ]; then
+        printf 'full'
+        return
+    fi
+
+    if [ -e "$vm_state/needs_full" ]; then
+        log "$vm: previous run did not complete, forcing full"
+        printf 'full'
+        return
+    fi
+
+    # Captured rather than piped into grep: under "set -o pipefail" a short
+    # reader exits first, virsh dies on SIGPIPE, and the pipeline reports
+    # failure even though the checkpoints are perfectly healthy.
+    checkpoint_list=$(virsh -c "$LIBVIRT_DEFAULT_URI" checkpoint-list "$vm" --name 2>/dev/null)
+    if [ -z "${checkpoint_list//[[:space:]]/}" ]; then
+        log "$vm: no libvirt checkpoints present, forcing full"
+        printf 'full'
+        return
+    fi
+
+    today=$(date +%w)
+    last_full=$(cat "$vm_state/last_full_date" 2>/dev/null)
+    if [ "$today" = "$FULL_BACKUP_DAY" ] && [ "$last_full" != "$(date +%F)" ]; then
+        printf 'full'
+        return
+    fi
+
+    printf 'inc'
 }
 
 backup_vm() {
     local vm="$1"
-    local vm_dir="$LOCAL_BACKUP_PATH/$vm"
-    local timestamp backup_dir remote_backup_dir metadata_dir remote_metadata_dir metadata_xml_dest metadata_manifest_dest manifest xml_file
-    local snapshot_name snapshot_attempted backup_failed=0
-    local -a diskspec_args snapshot_cmd
+    local vm_state="$STATE_DIR/$vm"
+    local ckpt_dir="$vm_state/checkpoints"
+    local chain_file="$vm_state/current_chain"
+    local socket="$NBD_SOCKET_DIR/$vm.sock"
+    local level ts chain chain_dir dest size st_backup st_write
+    local -a cmd
 
-    timestamp=$(date +"%Y%m%d-%H%M%S")
-    backup_dir="$vm_dir/full-$timestamp"
-    remote_backup_dir="$REMOTE_BACKUP_PATH/$vm/full-$timestamp"
-    metadata_dir="$backup_dir/metadata"
-    remote_metadata_dir="$remote_backup_dir/metadata"
-    metadata_xml_dest="$metadata_dir/domain.xml"
-    metadata_manifest_dest="$metadata_dir/disks.manifest"
-    manifest=$(mktemp)
-    xml_file=$(mktemp)
-    snapshot_name="vmbackup-$timestamp"
+    mkdir -p "$vm_state" "$ckpt_dir"
 
-    if ! ensure_base_disks "$vm"; then
-        rm -f "$manifest" "$xml_file"
-        return 1
-    fi
+    level=$(select_level "$vm" "$vm_state" "$chain_file")
+    ts=$(date +"%Y%m%d-%H%M%S")
 
-    if [ -n "$REMOTE_HOST" ]; then
-        metadata_xml_dest="$remote_metadata_dir/domain.xml"
-        metadata_manifest_dest="$remote_metadata_dir/disks.manifest"
-        if ! remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "mkdir -p '$remote_metadata_dir' '$remote_backup_dir/disks'" >>"$LOGFILE" 2>&1; then
-            report_failure "Remote mkdir fail $vm"
-            rm -f "$manifest" "$xml_file"
-            return 1
-        fi
+    if [ "$level" = "full" ]; then
+        chain="chain-$ts"
+        # A full backup resets the libvirt checkpoint chain, so stale
+        # checkpoint metadata from the previous chain must not linger.
+        rm -f -- "$ckpt_dir"/*.xml "$vm_state/$vm.cpt"
     else
-        mkdir -p "$metadata_dir" "$backup_dir/disks"
+        chain=$(cat "$chain_file")
     fi
 
-    if ! virsh -c "$LIBVIRT_DEFAULT_URI" dumpxml "$vm" >"$xml_file"; then
-        report_failure "Backup fail $vm: unable to dump domain XML"
-        rm -f "$manifest" "$xml_file"
+    chain_dir="$BACKUP_BASE/$vm/$chain"
+    dest="$chain_dir/$level-$ts.zip"
+
+    if ! target_mkdir "$chain_dir" >>"$LOGFILE" 2>&1; then
+        report_failure "Backup fail $vm: unable to create $chain_dir"
         return 1
     fi
 
-    : >"$manifest"
-    while read -r type device target source_path; do
-        local overlay_path backup_name
+    # Cleared only after the stream is confirmed written; a crash between
+    # here and then leaves the marker so the next run re-baselines.
+    touch "$vm_state/needs_full"
+    rm -f -- "$socket" "$vm_state"/backup.*.log
 
-        [ "$type" = "file" ] || continue
-        [ "$device" = "disk" ] || continue
-        [ -n "$target" ] || continue
-        [ -n "$source_path" ] || continue
+    cmd=(virtnbdbackup -d "$vm" -l "$level" -n -o - -C "$ckpt_dir" -f "$socket")
+    if [ "${COMPRESS:-yes}" = "yes" ]; then
+        cmd+=(-z)
+    fi
 
-        overlay_path="${source_path}.vmbackup-${timestamp}.${target}.overlay.qcow2"
-        backup_name="${target}__$(basename "$source_path").zst"
-        printf '%s|%s|%s|%s\n' "$target" "$source_path" "$overlay_path" "$backup_name" >>"$manifest"
-        diskspec_args+=(--diskspec "$target,snapshot=external,file=$overlay_path")
-    done < <(virsh -c "$LIBVIRT_DEFAULT_URI" domblklist --details "$vm" | awk 'NR>2 && NF >= 4 {print $1, $2, $3, $4}')
+    log "Backup $vm level=$level -> $chain/$level-$ts.zip"
 
-    if [ ! -s "$manifest" ]; then
-        report_failure "Backup fail $vm: no file-backed disks found"
-        rm -f "$manifest" "$xml_file"
+    # virtnbdbackup writes <vm>.cpt and its per-run log relative to the
+    # working directory when streaming to stdout, so it must run inside the
+    # per-VM state directory for the chain to stay coherent between runs.
+    if [ -n "$REMOTE_HOST" ]; then
+        ( cd "$vm_state" && exec "${cmd[@]}" 2>>"$LOGFILE" ) \
+            | remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "cat > $(shell_quote "$dest")"
+        st_backup=${PIPESTATUS[0]}
+        st_write=${PIPESTATUS[1]}
+    else
+        ( cd "$vm_state" && exec "${cmd[@]}" 2>>"$LOGFILE" ) >"$dest"
+        st_backup=$?
+        st_write=0
+    fi
+
+    rm -f -- "$socket"
+
+    if [ "$st_backup" -ne 0 ] || [ "$st_write" -ne 0 ]; then
+        report_failure "Backup fail $vm ($level): virtnbdbackup=$st_backup write=$st_write"
+        target_rm "$dest"
         return 1
     fi
 
-    snapshot_cmd=(virsh -c "$LIBVIRT_DEFAULT_URI" snapshot-create-as "$vm" "$snapshot_name" --disk-only --atomic --no-metadata)
-    snapshot_cmd+=("${diskspec_args[@]}")
-
-    log "Backup $vm (snapshot stream)"
-    log "Snapshot CMD: ${snapshot_cmd[*]} --quiesce"
-
-    if [ "${QUIESCE_WITH_GUEST_AGENT:-yes}" = "yes" ]; then
-        if "${snapshot_cmd[@]}" --quiesce >>"$LOGFILE" 2>&1; then
-            snapshot_attempted=1
-        else
-            log "Quiesced snapshot failed for $vm, retrying without --quiesce"
-        fi
-    fi
-
-    if [ -z "$snapshot_attempted" ]; then
-        if ! "${snapshot_cmd[@]}" >>"$LOGFILE" 2>&1; then
-            report_failure "Backup fail $vm: snapshot creation failed"
-            rm -f "$manifest" "$xml_file"
-            return 1
-        fi
-    fi
-
-    while IFS='|' read -r target source_path overlay_path backup_name; do
-        local disk_dest="$backup_dir/disks/$backup_name"
-        local remote_disk_dest="$remote_backup_dir/disks/$backup_name"
-
-        [ -n "$target" ] || continue
-        log "Streaming $vm disk $target from $source_path"
-
-        if [ -n "$REMOTE_HOST" ]; then
-            if ! stream_disk_to_remote "$source_path" "$remote_disk_dest" >>"$LOGFILE" 2>&1; then
-                log "Disk stream failed for $vm disk $target"
-                backup_failed=1
-                break
-            fi
-        else
-            mkdir -p "$backup_dir/disks"
-            if ! zstd -T0 -q -f "$source_path" -o "$disk_dest" >>"$LOGFILE" 2>&1; then
-                log "Disk compression failed for $vm disk $target"
-                backup_failed=1
-                break
-            fi
-        fi
-    done <"$manifest"
-
-    if ! cleanup_snapshots "$vm" "$manifest"; then
-        backup_failed=1
-    fi
-
-    if [ "$backup_failed" -eq 1 ]; then
-        report_failure "Backup fail $vm"
-        rm -f "$manifest" "$xml_file"
+    size=$(target_size "$dest")
+    if [ -z "$size" ] || [ "$size" -lt 1024 ]; then
+        report_failure "Backup fail $vm ($level): output missing or truncated (${size:-0} bytes)"
+        target_rm "$dest"
         return 1
     fi
 
-    if ! store_file "$xml_file" "$metadata_xml_dest" >>"$LOGFILE" 2>&1; then
-        report_failure "Backup fail $vm: unable to store domain XML"
-        rm -f "$manifest" "$xml_file"
-        return 1
+    if [ "$level" = "full" ]; then
+        printf '%s\n' "$chain" >"$chain_file"
+        date +%F >"$vm_state/last_full_date"
     fi
 
-    if ! store_file "$manifest" "$metadata_manifest_dest" >>"$LOGFILE" 2>&1; then
-        report_failure "Backup fail $vm: unable to store disk manifest"
-        rm -f "$manifest" "$xml_file"
-        return 1
-    fi
-
-    rm -f "$manifest" "$xml_file"
-    log "$vm OK"
+    rm -f -- "$vm_state/needs_full"
+    log "$vm OK ($level, $size bytes)"
     return 0
 }
 
@@ -295,23 +247,50 @@ exec 200>/var/lock/vm_backup.lock
 flock -n 200 || { log "Already running"; exit 1; }
 trap 'flock -u 200' EXIT
 
-mkdir -p "$LOCAL_BACKUP_PATH"
+if ! command -v virtnbdbackup >/dev/null 2>&1; then
+    report_failure "Backup aborted: virtnbdbackup not installed"
+    exit 1
+fi
 
-log "Starting snapshot-stream backup"
+mkdir -p "$STATE_DIR"
+if [ ! -d "$NBD_SOCKET_DIR" ]; then
+    report_failure "Backup aborted: $NBD_SOCKET_DIR missing, run setup.sh"
+    exit 1
+fi
 
-VMLIST=$(virsh -c "$LIBVIRT_DEFAULT_URI" list --state-running | awk 'NR>2 && $1 ~ /^[0-9]+$/ {print $2}')
+if [ -z "$REMOTE_HOST" ]; then
+    mkdir -p "$LOCAL_BACKUP_PATH"
+fi
+
+log "Starting virtnbdbackup run"
+
+if [ "$#" -gt 0 ]; then
+    VMLIST="$*"
+    log "Restricting run to: $VMLIST"
+else
+    VMLIST=$(virsh -c "$LIBVIRT_DEFAULT_URI" list --state-running | awk 'NR>2 && $1 ~ /^[0-9]+$/ {print $2}')
+fi
 [ -z "$VMLIST" ] && { log "No running VMs"; exit 0; }
 
 vm_count=$(echo "$VMLIST" | wc -w | tr -d ' ')
 success=0
+failed_vms=""
 
 log "Running VMs: $VMLIST"
 
 for VM in $VMLIST; do
     if backup_vm "$VM"; then
-        ((success++))
+        success=$((success + 1))
+    else
+        failed_vms="$failed_vms $VM"
     fi
 done
 
 log "Done: success $success / $vm_count"
+
+if [ "$success" -ne "$vm_count" ]; then
+    report_failure "Backup incomplete: $success / $vm_count OK, failed:$failed_vms"
+    exit 1
+fi
+
 notify "Backup complete: $success VMs"

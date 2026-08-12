@@ -19,7 +19,7 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 log() {
-    echo "[$(date +"%Y-%m-%d %H:%M:%S")] $1" | tee -a "$RETENTION_LOGFILE"
+    echo "[$(date +"%Y-%m-%d %H:%M:%S")] $1" >>"$RETENTION_LOGFILE"
 }
 
 remote_ssh_cmd() {
@@ -34,42 +34,69 @@ shell_quote() {
     printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
-delete_matching_backups() {
-    local pattern="$1"
-    local days="$2"
-    local backup_dir
+if [ -n "$REMOTE_HOST" ]; then
+    BACKUP_BASE="${REMOTE_BACKUP_PATH:-$LOCAL_BACKUP_PATH}"
+else
+    BACKUP_BASE="$LOCAL_BACKUP_PATH"
+fi
 
-    DELETE_COUNT=0
+# Backup chains are deleted whole: an incremental is worthless without the
+# full it descends from. The newest chain per VM is always kept regardless of
+# age, so a restore target still exists for VMs that stopped being backed up.
+read -r -d '' RETENTION_SNIPPET <<'RSCRIPT'
+base="$1"
+days="$2"
+deleted=0
+kept=0
 
-    if [ -n "$REMOTE_HOST" ]; then
-        local remote_base quoted_base quoted_pattern remote_cmd
-        remote_base="${REMOTE_BACKUP_PATH:-$LOCAL_BACKUP_PATH}"
-        quoted_base=$(shell_quote "$remote_base")
-        quoted_pattern=$(shell_quote "$pattern")
-        remote_cmd="find $quoted_base -mindepth 2 -maxdepth 2 -type d -name $quoted_pattern -mtime +$days -print"
+for vmdir in "$base"/*/; do
+    [ -d "$vmdir" ] || continue
 
-        while IFS= read -r backup_dir; do
-            [ -n "$backup_dir" ] || continue
-            if remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "rm -rf -- $(shell_quote "$backup_dir")"; then
-                log "Deleted remote $REMOTE_HOST:$backup_dir"
-                DELETE_COUNT=$((DELETE_COUNT + 1))
-            else
-                log "Failed to delete remote $REMOTE_HOST:$backup_dir"
-            fi
-        done < <(remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "$remote_cmd")
+    newest=$(find "$vmdir" -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -printf '%T@ %p\n' 2>/dev/null \
+        | sort -nr | head -1 | cut -d' ' -f2-)
 
-        return
-    fi
+    while IFS= read -r chain; do
+        [ -n "$chain" ] || continue
+        if [ "$chain" = "$newest" ]; then
+            kept=$((kept + 1))
+            echo "KEPT-NEWEST $chain"
+            continue
+        fi
+        if rm -rf -- "$chain"; then
+            deleted=$((deleted + 1))
+            echo "DELETED $chain"
+        else
+            echo "FAILED $chain"
+        fi
+    done < <(find "$vmdir" -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -mtime +"$days" -print 2>/dev/null)
+done
 
-    while IFS= read -r backup_dir; do
-        [ -n "$backup_dir" ] || continue
-        rm -rf -- "$backup_dir"
-        log "Deleted $backup_dir"
-        DELETE_COUNT=$((DELETE_COUNT + 1))
-    done < <(find "$LOCAL_BACKUP_PATH" -mindepth 2 -maxdepth 2 -type d -name "$pattern" -mtime +"$days" -print)
-}
+echo "SUMMARY deleted=$deleted kept_newest=$kept"
+RSCRIPT
 
-delete_matching_backups "full-*" "${FULL_RETENTION_DAYS:-14}"
-full_deleted="$DELETE_COUNT"
+DAYS="${FULL_RETENTION_DAYS:-14}"
 
-log "Retention cleanup complete (full=$full_deleted)"
+log "Retention start (base=$BACKUP_BASE days=$DAYS remote=${REMOTE_HOST:-none})"
+
+if [ -n "$REMOTE_HOST" ]; then
+    RESULT=$(printf '%s' "$RETENTION_SNIPPET" \
+        | remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "bash -s $(shell_quote "$BACKUP_BASE") $(shell_quote "$DAYS")")
+    STATUS=$?
+else
+    RESULT=$(printf '%s' "$RETENTION_SNIPPET" | bash -s "$BACKUP_BASE" "$DAYS")
+    STATUS=$?
+fi
+
+if [ "$STATUS" -ne 0 ]; then
+    log "Retention failed with status $STATUS"
+    exit 1
+fi
+
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+        SUMMARY*) log "Retention complete (${line#SUMMARY })" ;;
+        KEPT-NEWEST*) ;;
+        *) log "$line" ;;
+    esac
+done <<<"$RESULT"

@@ -4,10 +4,91 @@ set -o pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 CONFIG_FILE="$SCRIPT_DIR/config.sh"
 CRON_FILE="/etc/cron.d/vmbackup"
+APPARMOR_LOCAL="/etc/apparmor.d/local/abstractions/libvirt-qemu"
 
 if [ "$EUID" -ne 0 ]; then
     echo "Please run as root"
     exit 1
+fi
+
+PREPARE_ONLY=0
+if [ "${1:-}" = "--prepare" ]; then
+    PREPARE_ONLY=1
+fi
+
+NBD_SOCKET_DIR_DEFAULT="/var/lib/libvirt/vmbackup"
+STATE_DIR_DEFAULT="/var/lib/vmbackup"
+
+# Everything the hypervisor needs before vm_backup.sh can run. Safe to re-run,
+# and kept separate from config prompts so config-managed hosts can call
+# "setup.sh --prepare" without having their config.sh rewritten.
+prepare_system() {
+    local socket_dir="${1:-$NBD_SOCKET_DIR_DEFAULT}"
+    local state_dir="${2:-$STATE_DIR_DEFAULT}"
+
+    echo "Preparing hypervisor for virtnbdbackup"
+
+    if ! command -v virtnbdbackup >/dev/null 2>&1; then
+        echo "Installing virtnbdbackup"
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y virtnbdbackup || {
+            echo "ERROR: failed to install virtnbdbackup"
+            return 1
+        }
+    else
+        echo "virtnbdbackup present: $(virtnbdbackup -V 2>&1 | head -1)"
+    fi
+
+    # qemu creates the NBD socket as libvirt-qemu and must be able to unlink a
+    # stale one, so the directory is owned by that user rather than root.
+    mkdir -p "$socket_dir"
+    if id libvirt-qemu >/dev/null 2>&1; then
+        chown libvirt-qemu:libvirt-qemu "$socket_dir"
+    fi
+    chmod 0770 "$socket_dir"
+    echo "NBD socket dir: $socket_dir"
+
+    mkdir -p "$state_dir"
+    chmod 0700 "$state_dir"
+    echo "State dir: $state_dir"
+
+    # The per-domain libvirt AppArmor profiles deny socket creation outside a
+    # small set of paths; this override is the supported extension point.
+    if [ -d /etc/apparmor.d/abstractions ] && command -v apparmor_parser >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$APPARMOR_LOCAL")"
+        cat >"$APPARMOR_LOCAL" <<EOF
+# Managed by vmbackup setup.sh
+# Allow qemu to create the NBD sockets used by virtnbdbackup.
+$socket_dir/ rw,
+$socket_dir/** rwk,
+EOF
+        echo "Wrote AppArmor override: $APPARMOR_LOCAL"
+
+        local reloaded=0
+        for profile in /etc/apparmor.d/libvirt/libvirt-*; do
+            case "$profile" in
+                *.files) continue ;;
+            esac
+            [ -f "$profile" ] || continue
+            if apparmor_parser -r "$profile" 2>/dev/null; then
+                reloaded=$((reloaded + 1))
+            fi
+        done
+        echo "Reloaded $reloaded libvirt AppArmor profiles"
+    fi
+
+    return 0
+}
+
+if [ "$PREPARE_ONLY" -eq 1 ]; then
+    if [ -f "$CONFIG_FILE" ]; then
+        # shellcheck disable=SC1091
+        . "$CONFIG_FILE"
+    fi
+    prepare_system "${NBD_SOCKET_DIR:-$NBD_SOCKET_DIR_DEFAULT}" "${STATE_DIR:-$STATE_DIR_DEFAULT}" || exit 1
+    chmod +x "$SCRIPT_DIR"/*.sh
+    echo "Prepare complete. config.sh was not modified."
+    exit 0
 fi
 
 prompt() {
@@ -56,17 +137,22 @@ echo "Repo path: $SCRIPT_DIR"
 prompt LOCAL_BACKUP_PATH "Local backup path" "/local/vm_backups"
 prompt RESTORE_IMAGE_DIR "Restore image directory" "/var/lib/libvirt/images"
 prompt LIBVIRT_DEFAULT_URI "Libvirt URI" "qemu:///system"
-prompt REMOTE_HOST "Remote backup host (blank stores local .zst backups)" ""
+prompt REMOTE_HOST "Remote backup host (blank stores backups locally)" ""
 prompt REMOTE_USER "Remote backup user" "root"
 prompt REMOTE_BACKUP_PATH "Remote backup path" "/vm_backups"
-prompt RSYNC_SSH_KEY "SSH key for rsync" "/root/.ssh/id_rsa_backup"
+prompt RSYNC_SSH_KEY "SSH key for remote transfer" "/root/.ssh/id_rsa_backup"
+prompt STATE_DIR "Backup state directory" "$STATE_DIR_DEFAULT"
+prompt NBD_SOCKET_DIR "NBD socket directory" "$NBD_SOCKET_DIR_DEFAULT"
+prompt RESTORE_WORK_DIR "Restore staging directory" "/var/tmp/vmrestore"
+prompt FULL_BACKUP_DAY "Day of week for full backup (0=Sun..6=Sat)" "0"
+prompt_bool COMPRESS "Compress backups with lz4? (yes/no)" "yes"
 prompt ALERT_EMAIL_FROM "Alert email from (blank disables email)" ""
 prompt ALERT_EMAIL_TO "Alert email to (blank disables email)" ""
 prompt RESEND_API_KEY "Resend API key" "" 1
 prompt NTFY_URL_INPUT "ntfy URL or topic (blank disables ntfy)" ""
 NTFY_URL=$(normalize_ntfy_url "$NTFY_URL_INPUT")
 prompt_bool QUIESCE_WITH_GUEST_AGENT "Quiesce with guest agent when possible? (yes/no)" "yes"
-prompt FULL_RETENTION_DAYS "Full backup retention days" "14"
+prompt FULL_RETENTION_DAYS "Backup chain retention days" "14"
 prompt LOGFILE "Backup log file" "/var/log/vm_backup.log"
 prompt RESTORE_LOGFILE "Restore log file" "/var/log/vm_restore.log"
 prompt RETENTION_LOGFILE "Retention log file" "/var/log/vm_retention.log"
@@ -78,6 +164,8 @@ mkdir -p "$LOCAL_BACKUP_PATH" "$RESTORE_IMAGE_DIR" /var/lock
 touch "$LOGFILE" "$RESTORE_LOGFILE" "$RETENTION_LOGFILE"
 chmod 640 "$LOGFILE" "$RESTORE_LOGFILE" "$RETENTION_LOGFILE"
 
+prepare_system "$NBD_SOCKET_DIR" "$STATE_DIR" || exit 1
+
 cat >"$CONFIG_FILE" <<EOF
 #!/bin/bash
 LOCAL_BACKUP_PATH="$LOCAL_BACKUP_PATH"
@@ -87,6 +175,11 @@ REMOTE_HOST="$REMOTE_HOST"
 REMOTE_USER="$REMOTE_USER"
 REMOTE_BACKUP_PATH="$REMOTE_BACKUP_PATH"
 RSYNC_SSH_KEY="$RSYNC_SSH_KEY"
+STATE_DIR="$STATE_DIR"
+NBD_SOCKET_DIR="$NBD_SOCKET_DIR"
+RESTORE_WORK_DIR="$RESTORE_WORK_DIR"
+FULL_BACKUP_DAY="$FULL_BACKUP_DAY"
+COMPRESS="$COMPRESS"
 ALERT_EMAIL_FROM="$ALERT_EMAIL_FROM"
 ALERT_EMAIL_TO="$ALERT_EMAIL_TO"
 RESEND_API_KEY="$RESEND_API_KEY"
@@ -99,7 +192,7 @@ RETENTION_LOGFILE="$RETENTION_LOGFILE"
 EOF
 chmod 600 "$CONFIG_FILE"
 
-chmod +x "$SCRIPT_DIR/vm_backup.sh" "$SCRIPT_DIR/vm_restore.sh" "$SCRIPT_DIR/vm_retention.sh" "$SCRIPT_DIR/cleanup.sh" "$SCRIPT_DIR/setup.sh"
+chmod +x "$SCRIPT_DIR"/*.sh
 
 if [[ "$INSTALL_CRON" =~ ^([Yy][Ee][Ss]|[Yy])$ ]]; then
     cat >"$CRON_FILE" <<EOF
@@ -114,8 +207,9 @@ fi
 
 echo "Wrote config: $CONFIG_FILE"
 if [ -n "$REMOTE_HOST" ]; then
-    echo "Backup mode: remote zstd stream to $REMOTE_USER@$REMOTE_HOST:$REMOTE_BACKUP_PATH"
+    echo "Backup mode: virtnbdbackup streamed to $REMOTE_USER@$REMOTE_HOST:$REMOTE_BACKUP_PATH"
 else
-    echo "Backup mode: local zstd-compressed full backups under $LOCAL_BACKUP_PATH"
+    echo "Backup mode: virtnbdbackup written under $LOCAL_BACKUP_PATH"
 fi
+echo "Full backups run on day $FULL_BACKUP_DAY, incrementals on other days."
 echo "Setup complete. Future updates should only require git pull in $SCRIPT_DIR."
