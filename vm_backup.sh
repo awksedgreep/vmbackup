@@ -240,6 +240,7 @@ backup_vm() {
 
     rm -f -- "$vm_state/needs_full"
     log "$vm OK ($level, $size bytes)"
+    RUN_SUMMARY="${RUN_SUMMARY:+$RUN_SUMMARY, }$vm ($level)"
     return 0
 }
 
@@ -275,8 +276,11 @@ fi
 vm_count=$(echo "$VMLIST" | wc -w | tr -d ' ')
 success=0
 failed_vms=""
+RUN_SUMMARY=""
 
-log "Running VMs: $VMLIST"
+# Unquoted on purpose: collapses the newline-separated list onto one log line.
+# shellcheck disable=SC2086
+log "Running VMs: $(echo $VMLIST)"
 
 for VM in $VMLIST; do
     if backup_vm "$VM"; then
@@ -289,8 +293,10 @@ done
 log "Done: success $success / $vm_count"
 
 if [ "$success" -ne "$vm_count" ]; then
-    report_failure "Backup incomplete: $success / $vm_count OK, failed:$failed_vms"
+    report_failure "Backup incomplete: $success/$vm_count OK on $HYPERVISOR_HOSTNAME. Failed:$failed_vms. Succeeded: ${RUN_SUMMARY:-none}"
     exit 1
 fi
 
-notify "Backup complete: $success VMs"
+# Naming each VM and its level makes a one-VM manual run obviously different
+# from a full nightly sweep at a glance.
+notify "Backup complete on $HYPERVISOR_HOSTNAME: $success/$vm_count VMs - ${RUN_SUMMARY:-none}"
