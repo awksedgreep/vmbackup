@@ -168,7 +168,7 @@ backup_vm() {
     local chain_file="$vm_state/current_chain"
     local socket="$NBD_SOCKET_DIR/$vm.sock"
     local level ts chain chain_dir dest size st_backup st_write
-    local -a cmd
+    local -a cmd pipe_status
 
     mkdir -p "$vm_state" "$ckpt_dir"
 
@@ -210,8 +210,12 @@ backup_vm() {
     if [ -n "$REMOTE_HOST" ]; then
         ( cd "$vm_state" && exec "${cmd[@]}" 2>>"$LOGFILE" ) \
             | remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" "cat > $(shell_quote "$dest")"
-        st_backup=${PIPESTATUS[0]}
-        st_write=${PIPESTATUS[1]}
+        # PIPESTATUS is rebuilt by every command, including a plain
+        # assignment, so both stages must be copied out in one go or the
+        # second read returns empty and the write check silently passes.
+        pipe_status=("${PIPESTATUS[@]}")
+        st_backup=${pipe_status[0]}
+        st_write=${pipe_status[1]}
     else
         ( cd "$vm_state" && exec "${cmd[@]}" 2>>"$LOGFILE" ) >"$dest"
         st_backup=$?
