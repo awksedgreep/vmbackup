@@ -15,6 +15,9 @@ fi
 
 export LIBVIRT_DEFAULT_URI="${LIBVIRT_DEFAULT_URI:-qemu:///system}"
 RESTORE_WORK_DIR="${RESTORE_WORK_DIR:-/var/tmp/vmrestore}"
+RESTORE_IMAGE_OWNER="${RESTORE_IMAGE_OWNER:-libvirt-qemu}"
+RESTORE_IMAGE_GROUP="${RESTORE_IMAGE_GROUP:-libvirt-qemu}"
+RESTORE_IMAGE_MODE="${RESTORE_IMAGE_MODE:-0640}"
 
 if [ "$EUID" -ne 0 ]; then
     echo "Please run as root"
@@ -26,7 +29,7 @@ log() {
 }
 
 usage() {
-    echo "Usage: $0 [--nolink] [--nostart] [--chain NAME] <VM_NAME> [NEW_VM_NAME]"
+    echo "Usage: $0 [--nolink] [--nostart] [--preserve-identity] [--chain NAME] <VM_NAME> [NEW_VM_NAME]"
     echo "       $0 --list <VM_NAME>"
 }
 
@@ -44,28 +47,6 @@ remote_ssh_cmd() {
 
 shell_quote() {
     printf "'%s'" "${1//\'/\'\\\'\'}"
-}
-
-set_interfaces_link_down() {
-    local xml_file="$1"
-    local perl_script
-
-    perl_script=$(mktemp)
-    cat >"$perl_script" <<'PERL'
-s{<interface\b.*?</interface>}{
-    my $block = $&;
-    $block =~ s{<link\s+state=(["']).*?\1\s*/>}{<link state="down"/>}g;
-    if ($block !~ /<link\s+state=/) {
-        $block =~ s{(<source\b[^>]*/>)}{$1\n      <link state="down"/>};
-    }
-    $block;
-}gse;
-PERL
-
-    perl -0pi "$perl_script" "$xml_file"
-    local status=$?
-    rm -f "$perl_script"
-    return "$status"
 }
 
 if [ -n "$REMOTE_HOST" ]; then
@@ -97,12 +78,14 @@ target_fetch() {
 NO_LINK=0
 NO_START=0
 LIST_ONLY=0
+PRESERVE_IDENTITY=0
 CHAIN_NAME=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --nolink) NO_LINK=1; shift ;;
         --nostart) NO_START=1; shift ;;
+        --preserve-identity) PRESERVE_IDENTITY=1; shift ;;
         --list) LIST_ONLY=1; shift ;;
         --chain) CHAIN_NAME="$2"; shift 2 ;;
         --help|-h) usage; exit 0 ;;
@@ -116,6 +99,27 @@ NEW_VM_NAME=${2:-$VM_NAME}
 
 if [ -z "$VM_NAME" ]; then
     usage
+    exit 1
+fi
+
+if [ "$PRESERVE_IDENTITY" -eq 1 ] \
+    && { [ "$NO_LINK" -ne 1 ] || [ "$NO_START" -ne 1 ]; }; then
+    echo "--preserve-identity requires both --nolink and --nostart"
+    exit 1
+fi
+
+if ! [[ "$RESTORE_IMAGE_MODE" =~ ^0?[0-7]{3}$ ]]; then
+    log "ERROR: invalid RESTORE_IMAGE_MODE: $RESTORE_IMAGE_MODE"
+    exit 1
+fi
+
+if ! getent passwd "$RESTORE_IMAGE_OWNER" >/dev/null; then
+    log "ERROR: restore image owner does not exist: $RESTORE_IMAGE_OWNER"
+    exit 1
+fi
+
+if ! getent group "$RESTORE_IMAGE_GROUP" >/dev/null; then
+    log "ERROR: restore image group does not exist: $RESTORE_IMAGE_GROUP"
     exit 1
 fi
 
@@ -205,6 +209,10 @@ if [ ! -f "$RESTORED/vmconfig.xml" ]; then
 fi
 
 if virsh -c "$LIBVIRT_DEFAULT_URI" dominfo "$NEW_VM_NAME" >/dev/null 2>&1; then
+    if [ "$PRESERVE_IDENTITY" -eq 1 ]; then
+        log "Refusing identity-preserving restore: target domain $NEW_VM_NAME already exists"
+        exit 1
+    fi
     read -r -p "VM $NEW_VM_NAME exists. Undefine it? (y/N): " REPLY
     if [[ $REPLY =~ ^[Yy]$ ]]; then
         if virsh -c "$LIBVIRT_DEFAULT_URI" domstate "$NEW_VM_NAME" 2>/dev/null | grep -qi running; then
@@ -224,23 +232,35 @@ if virsh -c "$LIBVIRT_DEFAULT_URI" dominfo "$NEW_VM_NAME" >/dev/null 2>&1; then
 fi
 
 TMP_XML=$(mktemp)
-cp "$RESTORED/vmconfig.xml" "$TMP_XML"
-
-OLD_VM_NAME=$(sed -n 's:.*<name>\(.*\)</name>.*:\1:p' "$RESTORED/vmconfig.xml" | head -1)
-OLD_VM_NAME_ESCAPED=$(escape_sed "$OLD_VM_NAME")
-NEW_VM_NAME_ESCAPED=$(escape_sed "$NEW_VM_NAME")
-
-sed -i.bak "0,/<name>${OLD_VM_NAME_ESCAPED}<\/name>/s//<name>${NEW_VM_NAME_ESCAPED}<\/name>/" "$TMP_XML"
-sed -i.bak '/<uuid>/d' "$TMP_XML"
-sed -i.bak '/<mac address=/d' "$TMP_XML"
-rm -f "$TMP_XML.bak"
-
+render_args=(
+    --input "$RESTORED/vmconfig.xml"
+    --output "$TMP_XML"
+    --name "$NEW_VM_NAME"
+)
+if [ "$PRESERVE_IDENTITY" -eq 1 ]; then
+    render_args+=(--preserve-identity)
+fi
 if [ "$NO_LINK" -eq 1 ]; then
-    if ! set_interfaces_link_down "$TMP_XML"; then
-        log "Failed to mark restored interfaces link-down"
+    render_args+=(--link-down)
+fi
+
+if ! python3 "$SCRIPT_DIR/render_restore_xml.py" "${render_args[@]}"; then
+    log "Failed to render restored domain XML"
+    rm -f "$TMP_XML"
+    exit 1
+fi
+
+if [ "$PRESERVE_IDENTITY" -eq 1 ]; then
+    saved_uuid=$(sed -n 's:.*<uuid>\(.*\)</uuid>.*:\1:p' "$TMP_XML" | head -1)
+    if virsh -c "$LIBVIRT_DEFAULT_URI" dominfo "$saved_uuid" >/dev/null 2>&1; then
+        log "Refusing identity-preserving restore: UUID $saved_uuid is already defined"
         rm -f "$TMP_XML"
         exit 1
     fi
+    log "Saved UUID and MAC addresses will be preserved"
+fi
+
+if [ "$NO_LINK" -eq 1 ]; then
     log "Interfaces will be restored with link state down"
 fi
 
@@ -294,6 +314,12 @@ while IFS='|' read -r target source_path; do
 
     if ! mv -f -- "$restored_file" "$dest_path"; then
         log "Failed to place disk $target at $dest_path"
+        rm -f "$TMP_XML"
+        exit 1
+    fi
+    if ! chown "$RESTORE_IMAGE_OWNER:$RESTORE_IMAGE_GROUP" "$dest_path" \
+        || ! chmod "$RESTORE_IMAGE_MODE" "$dest_path"; then
+        log "Failed to set restore image ownership or mode on $dest_path"
         rm -f "$TMP_XML"
         exit 1
     fi

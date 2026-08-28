@@ -113,6 +113,8 @@ Options:
 - `--chain <name>`: restore a specific chain instead of the newest
 - `--nolink`: restore NICs with libvirt link state set to down
 - `--nostart`: define the restored VM but do not start it
+- `--preserve-identity`: retain the saved libvirt UUID and MAC addresses;
+  requires both `--nolink` and `--nostart`, and refuses an existing UUID
 
 Examples:
 
@@ -141,8 +143,12 @@ Behavior notes:
 - if the target VM name already exists, the script prompts before undefining it
 - restored clones get a fresh UUID
 - `<mac address=...>` entries are removed from the saved XML so libvirt can assign new MAC addresses
+- identity-preserving restores retain the saved UUID and MAC addresses for licensed appliances;
+  the original VM must be absent and the restored definition must be inspected before any link is enabled
 - `--nolink` is intended for test restores where you do not want the guest networking to come up immediately
 - `--nostart` is the safest option when you want to inspect the restored VM definition before booting it
+- restored disks are normalized to `RESTORE_IMAGE_OWNER`, `RESTORE_IMAGE_GROUP`, and
+  `RESTORE_IMAGE_MODE` before the domain is defined
 - restores stage data under `RESTORE_WORK_DIR`, which needs room for the chain plus the restored disks
 
 ## Notes
