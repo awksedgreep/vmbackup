@@ -128,6 +128,11 @@ if ! command -v virtnbdrestore >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+    log "ERROR: python3 not installed (required by vm_restore.sh)"
+    exit 1
+fi
+
 VM_BACKUP_DIR="$BACKUP_BASE/$VM_NAME"
 
 CHAINS=$(target_run "find $(shell_quote "$VM_BACKUP_DIR") -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | cut -d' ' -f2-")

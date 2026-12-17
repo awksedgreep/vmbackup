@@ -24,7 +24,8 @@ For each running VM it will:
 4. record the chain directory and clear the re-baseline marker on success
 
 Guest filesystems are frozen and thawed via the qemu guest agent when available, so no
-external snapshot or `blockcommit` pivot is involved.
+external snapshot or `blockcommit` pivot is involved. `virtnbdbackup` attempts the
+guest-agent freeze by default; `vmbackup` has no separate quiesce toggle.
 
 ### Layout
 
@@ -55,18 +56,28 @@ A `full` is forced when any of these hold, so an unusable chain is never extende
 
 - no chain has been recorded yet
 - the previous run did not finish (a `needs_full` marker survives)
+- the recorded chain directory is missing or has no `full-*.zip`
 - the VM has no libvirt checkpoints
 - today matches `FULL_BACKUP_DAY`
+
+A backup is only recorded as successful after its destination size is checked and the zip
+archive passes an integrity test. A failed validation leaves the `needs_full` marker in place
+and deletes the bad output.
 
 ## Requirements
 
 - `virtnbdbackup` (Debian 13+: `apt install virtnbdbackup`)
 - libvirt 7.6.0 or newer, which enables incremental backup without domain XML changes
 - QCOW2 disks; raw disks cannot carry dirty bitmaps and fall back to full copies
+- `python3` for restore unpacking/XML mapping and backup archive validation
+- `curl` when ntfy or email alerts are configured
+- `ssh` when `REMOTE_HOST` is configured; the remote host must provide `python3` or `unzip` for archive validation
 - an AppArmor override permitting qemu to create NBD sockets, written by `setup.sh`
 
-`setup.sh` installs the package, creates `NBD_SOCKET_DIR` owned by `libvirt-qemu`, writes
-`/etc/apparmor.d/local/abstractions/libvirt-qemu`, and reloads the per-domain libvirt profiles.
+`setup.sh` installs missing packages (`virtnbdbackup`, `curl`, `python3`), creates
+`NBD_SOCKET_DIR` owned by `libvirt-qemu`, maintains a managed block in
+`/etc/apparmor.d/local/abstractions/libvirt-qemu` without discarding existing local rules, and
+reloads the per-domain libvirt profiles.
 
 ## Scripts
 
@@ -157,7 +168,9 @@ Behavior notes:
 - `setup.sh` accepts either a full ntfy URL or a bare topic and normalizes bare topics to `https://ntfy.sh/<topic>`.
 - email alerts require explicit `from` and `to` addresses plus a Resend API key
 - `ALERT_EMAIL_TO` may be a comma-separated recipient list
+- re-running `setup.sh` with cron disabled removes an existing `/etc/cron.d/vmbackup`
 - `setup.sh` writes cron entries that point back to this checkout, so `git pull` updates what cron runs.
 - when `REMOTE_HOST` is configured, `vm_retention.sh` prunes chains on the remote host under `REMOTE_BACKUP_PATH`; otherwise it prunes under `LOCAL_BACKUP_PATH`
-- retention always keeps the newest chain for a VM regardless of age, so a restore target survives even after a VM stops being backed up
+- retention always keeps the newest chain for a VM regardless of age, so a restore target survives even after a VM stops being backed up; retention exits non-zero if scanning or deleting a chain fails
+- `cleanup.sh` removes remote backups under `REMOTE_BACKUP_PATH` when `REMOTE_HOST` is configured and refuses unsafe recursive deletion paths
 - `vm_backup.sh` exits non-zero and alerts if any VM fails, so cron surfaces partial runs

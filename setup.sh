@@ -18,6 +18,60 @@ fi
 
 NBD_SOCKET_DIR_DEFAULT="/var/lib/libvirt/vmbackup"
 STATE_DIR_DEFAULT="/var/lib/vmbackup"
+APPARMOR_BEGIN="# BEGIN vmbackup"
+APPARMOR_END="# END vmbackup"
+APPARMOR_LEGACY_HEADER="# Managed by vmbackup setup.sh"
+
+write_apparmor_override() {
+    local socket_dir="$1"
+    local tmp
+
+    tmp=$(mktemp) || {
+        echo "ERROR: unable to create temporary file"
+        return 1
+    }
+
+    if [ -f "$APPARMOR_LOCAL" ]; then
+        if ! awk -v begin="$APPARMOR_BEGIN" -v end="$APPARMOR_END" -v legacy="$APPARMOR_LEGACY_HEADER" '
+            $0 == begin { skip = 1; next }
+            skip && $0 == end { skip = 0; next }
+            $0 == legacy { legacy_lines = 3; next }
+            legacy_lines > 0 { legacy_lines--; next }
+            !skip { print }
+        ' "$APPARMOR_LOCAL" >"$tmp"; then
+            rm -f "$tmp"
+            echo "ERROR: unable to read $APPARMOR_LOCAL"
+            return 1
+        fi
+    fi
+
+    {
+        printf '%s\n' "$APPARMOR_BEGIN"
+        printf '%s\n' "# Allow qemu to create the NBD sockets used by virtnbdbackup."
+        printf '%s\n' "$socket_dir/ rw,"
+        printf '%s\n' "$socket_dir/** rwk,"
+        printf '%s\n' "$APPARMOR_END"
+    } >>"$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+
+    if [ -f "$APPARMOR_LOCAL" ]; then
+        cat "$tmp" >"$APPARMOR_LOCAL" || {
+            rm -f "$tmp"
+            echo "ERROR: unable to update $APPARMOR_LOCAL"
+            return 1
+        }
+    else
+        cat "$tmp" >"$APPARMOR_LOCAL" || {
+            rm -f "$tmp"
+            echo "ERROR: unable to create $APPARMOR_LOCAL"
+            return 1
+        }
+        chmod 0644 "$APPARMOR_LOCAL"
+    fi
+    rm -f "$tmp"
+}
 
 # Everything the hypervisor needs before vm_backup.sh can run. Safe to re-run,
 # and kept separate from config prompts so config-managed hosts can call
@@ -26,18 +80,31 @@ prepare_system() {
     local socket_dir="${1:-$NBD_SOCKET_DIR_DEFAULT}"
     local state_dir="${2:-$STATE_DIR_DEFAULT}"
 
+    local -a missing=()
+    local dep
+
     echo "Preparing hypervisor for virtnbdbackup"
 
-    if ! command -v virtnbdbackup >/dev/null 2>&1; then
-        echo "Installing virtnbdbackup"
+    for dep in virtnbdbackup curl python3; do
+        if ! command -v "$dep" >/dev/null 2>&1; then
+            missing+=("$dep")
+        fi
+    done
+
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "Installing: ${missing[*]}"
         apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y virtnbdbackup || {
-            echo "ERROR: failed to install virtnbdbackup"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" || {
+            echo "ERROR: failed to install: ${missing[*]}"
             return 1
         }
-    else
-        echo "virtnbdbackup present: $(virtnbdbackup -V 2>&1 | head -1)"
     fi
+
+    if ! command -v virtnbdbackup >/dev/null 2>&1; then
+        echo "ERROR: virtnbdbackup is still not available after install"
+        return 1
+    fi
+    echo "virtnbdbackup present: $(virtnbdbackup -V 2>&1 | head -1)"
 
     # qemu creates the NBD socket as libvirt-qemu and must be able to unlink a
     # stale one, so the directory is owned by that user rather than root.
@@ -56,12 +123,7 @@ prepare_system() {
     # small set of paths; this override is the supported extension point.
     if [ -d /etc/apparmor.d/abstractions ] && command -v apparmor_parser >/dev/null 2>&1; then
         mkdir -p "$(dirname "$APPARMOR_LOCAL")"
-        cat >"$APPARMOR_LOCAL" <<EOF
-# Managed by vmbackup setup.sh
-# Allow qemu to create the NBD sockets used by virtnbdbackup.
-$socket_dir/ rw,
-$socket_dir/** rwk,
-EOF
+        write_apparmor_override "$socket_dir" || return 1
         echo "Wrote AppArmor override: $APPARMOR_LOCAL"
 
         local reloaded=0
@@ -206,6 +268,13 @@ EOF
     chmod 644 "$CRON_FILE"
     echo "Wrote cron file: $CRON_FILE"
 else
+    if [ -f "$CRON_FILE" ]; then
+        rm -f "$CRON_FILE" || {
+            echo "ERROR: failed to remove existing cron file: $CRON_FILE"
+            exit 1
+        }
+        echo "Removed existing cron file: $CRON_FILE"
+    fi
     echo "Skipped cron installation."
 fi
 

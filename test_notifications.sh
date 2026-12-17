@@ -13,6 +13,11 @@ fi
 # shellcheck disable=SC1091
 . "$CONFIG_FILE"
 
+if ! command -v curl >/dev/null 2>&1; then
+    echo "ERROR: curl not installed (required for notification tests)"
+    exit 1
+fi
+
 HYPERVISOR_HOSTNAME=$(hostname -s 2>/dev/null || hostname)
 MESSAGE=${1:-"vmbackup notification test from $HYPERVISOR_HOSTNAME"}
 
@@ -55,10 +60,15 @@ notify() {
         https://api.resend.com/emails
 }
 
+status=0
 echo "Sending ntfy test"
-ntfy "$MESSAGE"
+ntfy "$MESSAGE" || status=1
 echo
 echo "Sending email test"
-notify "$MESSAGE"
+notify "$MESSAGE" || status=1
 echo
+if [ "$status" -ne 0 ]; then
+    echo "One or more notification tests failed"
+    exit "$status"
+fi
 echo "Notification tests completed"

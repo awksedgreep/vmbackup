@@ -123,12 +123,34 @@ target_size() {
     fi
 }
 
+target_has_full() {
+    local dir="$1"
+    if [ -n "$REMOTE_HOST" ]; then
+        remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" \
+            "test -d $(shell_quote "$dir") && find $(shell_quote "$dir") -mindepth 1 -maxdepth 1 -type f -name 'full-*.zip' -print -quit | grep -q ." \
+            </dev/null
+    else
+        [ -d "$dir" ] && [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -type f -name 'full-*.zip' -print -quit 2>/dev/null)" ]
+    fi
+}
+
+target_validate() {
+    local path="$1"
+    if [ -n "$REMOTE_HOST" ]; then
+        remote_ssh_cmd "$REMOTE_USER@$REMOTE_HOST" \
+            "if command -v python3 >/dev/null 2>&1; then python3 -m zipfile -t $(shell_quote "$path"); elif command -v unzip >/dev/null 2>&1; then unzip -tqq $(shell_quote "$path"); else echo 'no zip validator (python3 or unzip) on remote host' >&2; exit 127; fi" \
+            </dev/null
+    else
+        python3 -m zipfile -t "$path"
+    fi
+}
+
 # Decide whether this run needs a fresh full backup. Incrementals are only
 # valid while the libvirt checkpoint chain and the recorded chain directory
 # both still exist, so any doubt resolves to full.
 select_level() {
     local vm="$1" vm_state="$2" chain_file="$3"
-    local today last_full checkpoint_list
+    local today last_full checkpoint_list chain chain_dir
 
     if [ ! -s "$chain_file" ]; then
         printf 'full'
@@ -137,6 +159,14 @@ select_level() {
 
     if [ -e "$vm_state/needs_full" ]; then
         log "$vm: previous run did not complete, forcing full"
+        printf 'full'
+        return
+    fi
+
+    chain=$(cat "$chain_file" 2>/dev/null)
+    chain_dir="$BACKUP_BASE/$vm/$chain"
+    if [ -z "$chain" ] || ! target_has_full "$chain_dir"; then
+        log "$vm: recorded chain $chain is missing or has no full, forcing full"
         printf 'full'
         return
     fi
@@ -237,6 +267,12 @@ backup_vm() {
         return 1
     fi
 
+    if ! target_validate "$dest" >>"$LOGFILE" 2>&1; then
+        report_failure "Backup fail $vm ($level): archive validation failed"
+        target_rm "$dest"
+        return 1
+    fi
+
     if [ "$level" = "full" ]; then
         printf '%s\n' "$chain" >"$chain_file"
         date +%F >"$vm_state/last_full_date"
@@ -254,6 +290,23 @@ trap 'flock -u 200' EXIT
 
 if ! command -v virtnbdbackup >/dev/null 2>&1; then
     report_failure "Backup aborted: virtnbdbackup not installed"
+    exit 1
+fi
+
+if { [ -n "$NTFY_URL" ] || { [ -n "$RESEND_API_KEY" ] && [ -n "$ALERT_EMAIL_FROM" ] && [ -n "$ALERT_EMAIL_TO" ]; }; } &&
+    ! command -v curl >/dev/null 2>&1; then
+    log "Backup aborted: curl not installed (required for configured alerts)"
+    echo "ERROR: curl not installed (required for configured alerts)" >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    report_failure "Backup aborted: python3 not installed (required for archive validation)"
+    exit 1
+fi
+
+if [ -n "$REMOTE_HOST" ] && ! command -v ssh >/dev/null 2>&1; then
+    report_failure "Backup aborted: ssh not installed"
     exit 1
 fi
 

@@ -48,12 +48,34 @@ base="$1"
 days="$2"
 deleted=0
 kept=0
+failed=0
+
+if [ ! -d "$base" ]; then
+    echo "FAILED base $base is not a directory"
+    exit 1
+fi
+
+chains_file=$(mktemp) || { echo "FAILED unable to create temporary file"; exit 1; }
+old_file=$(mktemp) || { rm -f -- "$chains_file"; echo "FAILED unable to create temporary file"; exit 1; }
+trap 'rm -f -- "$chains_file" "$old_file"' EXIT
 
 for vmdir in "$base"/*/; do
     [ -d "$vmdir" ] || continue
 
-    newest=$(find "$vmdir" -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -printf '%T@ %p\n' 2>/dev/null \
-        | sort -nr | head -1 | cut -d' ' -f2-)
+    if ! find "$vmdir" -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -printf '%T@ %p\n' >"$chains_file" 2>/dev/null; then
+        echo "FAILED scanning $vmdir"
+        failed=$((failed + 1))
+        continue
+    fi
+    [ -s "$chains_file" ] || continue
+
+    newest=$(sort -nr "$chains_file" | head -1 | cut -d' ' -f2-)
+
+    if ! find "$vmdir" -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -mtime +"$days" -print >"$old_file" 2>/dev/null; then
+        echo "FAILED scanning $vmdir"
+        failed=$((failed + 1))
+        continue
+    fi
 
     while IFS= read -r chain; do
         [ -n "$chain" ] || continue
@@ -66,12 +88,14 @@ for vmdir in "$base"/*/; do
             deleted=$((deleted + 1))
             echo "DELETED $chain"
         else
+            failed=$((failed + 1))
             echo "FAILED $chain"
         fi
-    done < <(find "$vmdir" -mindepth 1 -maxdepth 1 -type d -name 'chain-*' -mtime +"$days" -print 2>/dev/null)
+    done <"$old_file"
 done
 
-echo "SUMMARY deleted=$deleted kept_newest=$kept"
+echo "SUMMARY deleted=$deleted kept_newest=$kept failed=$failed"
+[ "$failed" -eq 0 ] || exit 1
 RSCRIPT
 
 DAYS="${FULL_RETENTION_DAYS:-14}"
@@ -87,16 +111,16 @@ else
     STATUS=$?
 fi
 
-if [ "$STATUS" -ne 0 ]; then
-    log "Retention failed with status $STATUS"
-    exit 1
-fi
-
 while IFS= read -r line; do
     [ -n "$line" ] || continue
     case "$line" in
-        SUMMARY*) log "Retention complete (${line#SUMMARY })" ;;
+        SUMMARY*) log "Retention summary (${line#SUMMARY })" ;;
         KEPT-NEWEST*) ;;
         *) log "$line" ;;
     esac
 done <<<"$RESULT"
+
+if [ "$STATUS" -ne 0 ]; then
+    log "Retention failed with status $STATUS"
+    exit 1
+fi
